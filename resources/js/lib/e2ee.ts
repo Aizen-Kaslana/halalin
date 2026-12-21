@@ -80,6 +80,9 @@ function getXsrfToken(): string | null {
 function buildHeaders(includeJsonBody = false): Record<string, string> {
     const headers: Record<string, string> = {
         Accept: 'application/json',
+        // Tandai sebagai ajax agar Laravel tidak menyimpan URL JSON ini
+        // sebagai "halaman sebelumnya" (dipakai oleh back()).
+        'X-Requested-With': 'XMLHttpRequest',
     };
 
     if (includeJsonBody) {

@@ -17,7 +17,6 @@ class ChatController extends Controller
     public function index(Request $request, ?ChatRoom $room = null)
     {
         $user = $request->user();
-        $wardIds = Guardian::wardIdsFor($user->id);
 
         if (! $room) {
             $room = ChatRoom::whereHas('interest', fn ($query) => $query
@@ -47,6 +46,7 @@ class ChatController extends Controller
         $interest = $room->interest;
 
         // Tentukan lawan bicara (untuk kandidat: pasangan; untuk wali: pihak lawan dari ward)
+        $wardIds = CaseAssignments::wards($interest, $user);
         $isSenderSide = $interest->sender_id === $user->id
             || $wardIds->contains($interest->sender_id);
         $partnerUser = $isSenderSide ? $interest->receiver : $interest->sender;

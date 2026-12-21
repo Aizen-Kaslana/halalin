@@ -264,7 +264,8 @@ class GuardianPortalController extends Controller
 
         $message = DB::transaction(function () use ($chatRoom, $request, $validated) {
             $case = Interest::lockForUpdate()->findOrFail($chatRoom->interest_id);
-            abort_unless($request->user()->can('sendGuidance', $case) && $chatRoom->refresh()->status === 'unlocked', 403);
+            $chatRoom->refresh()->setRelation('interest', $case);
+            abort_unless($request->user()->can('sendGuidance', $case) && $request->user()->can('sendMessage', $chatRoom), 403);
 
             return Message::create([
                 'room_id' => $chatRoom->id,
@@ -325,11 +326,21 @@ class GuardianPortalController extends Controller
         $user = $request->user();
 
         /** @var array{type: string, message: string, broadcastMessage: Message|null} $outcome */
-        $outcome = DB::transaction(function () use ($interest, $user): array {
+        $fromStage = $request->validated('from_stage');
+
+        $outcome = DB::transaction(function () use ($interest, $user, $fromStage): array {
             $locked = Interest::query()->whereKey($interest->getKey())->lockForUpdate()->first();
             abort_unless($locked, 404);
             $wardIds = CaseAssignments::wards($locked, $user);
             abort_if($wardIds->isEmpty(), 403);
+
+            if ($fromStage !== null && (int) $fromStage !== (int) $locked->current_stage) {
+                return [
+                    'type' => 'error',
+                    'message' => 'Tahap sudah berubah. Halaman dimuat ulang, silakan periksa status terbaru.',
+                    'broadcastMessage' => null,
+                ];
+            }
 
             if ($locked->status !== Interest::STATUS_LANJUT) {
                 return [

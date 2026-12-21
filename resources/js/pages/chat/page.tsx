@@ -195,8 +195,12 @@ function ActiveChatRoom({
                     ciphertext_sha256: encrypted.ciphertextSha256,
                 };
             } catch {
-                // Fallback ke plaintext jika enkripsi gagal di perangkat
-                payload = { content };
+                setMessages((prev) => prev.filter((m) => m.id !== tempId));
+                setIsSending(false);
+                toast.error(
+                    'Enkripsi gagal. Pesan tidak dikirim demi keamanan; coba muat ulang halaman.',
+                );
+                return;
             }
         }
 

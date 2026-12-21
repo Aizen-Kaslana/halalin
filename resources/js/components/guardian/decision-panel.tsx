@@ -49,23 +49,38 @@ export function DecisionPanel({
     const canTogglePause =
         interest.status !== 'BERHENTI' && interest.current_stage >= 2;
 
+    const reloadPortal = () => {
+        router.reload({
+            only: ['interests', 'activeInterestId'],
+        });
+    };
+
     const handleAdvanceStage = () => {
         if (!canAdvanceStage || waitingOtherGuardianForStage3 || advancing) {
             return;
         }
 
         setAdvancing(true);
+        let succeeded = false;
         router.post(
             advanceStage(interest.id).url,
-            {},
+            { from_stage: interest.current_stage },
             {
                 preserveScroll: true,
-                onSuccess: () => toast.success('Tahap ta\'aruf berhasil dilanjutkan.'),
+                onSuccess: () => {
+                    succeeded = true;
+                    toast.success('Tahap ta\'aruf berhasil dilanjutkan.');
+                },
                 onError: (errors) => {
                     const firstError = Object.values(errors)[0];
                     toast.error(firstError ?? 'Gagal melanjutkan tahap ta\'aruf.');
                 },
-                onFinish: () => setAdvancing(false),
+                onFinish: () => {
+                    setAdvancing(false);
+                    // Request gagal (error/respons tidak valid): muat ulang
+                    // props portal agar tombol dan label tahap tidak usang.
+                    if (!succeeded) reloadPortal();
+                },
             },
         );
     };

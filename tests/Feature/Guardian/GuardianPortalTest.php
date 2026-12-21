@@ -218,7 +218,7 @@ test('sender guardian approval sets sender_guardian_approved_at and does not for
         ->and($interest->current_stage)->toBe(1);
 });
 
-test('fourth party guardian approval activates taaruf into stage 2 with locked chat room', function () {
+test('fourth party guardian approval activates taaruf into stage 2 with unlocked chat room', function () {
     $fixture = makePortalFixture();
     $interest = $fixture['interest'];
     $interest->update(['sender_guardian_approved_at' => now()->subHour()]);
@@ -234,7 +234,7 @@ test('fourth party guardian approval activates taaruf into stage 2 with locked c
         ->and($interest->status)->toBe(Interest::STATUS_LANJUT)
         ->and($interest->current_stage)->toBe(2)
         ->and($room)->not->toBeNull()
-        ->and($room->status)->toBe('locked');
+        ->and($room->status)->toBe('unlocked');
 });
 
 test('approve cannot be abused to unpause a stage 2 paused session', function () {
@@ -385,7 +385,7 @@ test('sendGuidance is forbidden when chat room is locked or interest is paused, 
     $interest = $fixture['interest'];
     $interest->update([
         'status' => Interest::STATUS_LANJUT,
-        'current_stage' => 3,
+        'current_stage' => 2,
     ]);
     $room = ChatRoom::query()->create([
         'interest_id' => $interest->id,
@@ -410,6 +410,13 @@ test('sendGuidance is forbidden when chat room is locked or interest is paused, 
         ->assertRedirect();
 
     expect(Message::query()->where('room_id', $room->id)->where('sender_role', 'guardian')->count())->toBe(1);
+
+    // Tahap 3: wali hanya menyimak, arahan ditolak.
+    $interest->update(['current_stage' => 3]);
+
+    $this->actingAs($fixture['senderGuardian'])
+        ->post("/guardian/chat-rooms/{$room->id}/guidance", ['body' => 'Arahan tahap 3'])
+        ->assertForbidden();
 });
 
 test('terminate records end_type, ended_by, ended_at, end_reason and blocks chat room', function () {
@@ -460,4 +467,41 @@ test('TaarufStageSeeder seeds a valid guardian role account that can access guar
             ->component('guardian/portal')
             ->has('interests', 1)
         );
+});
+
+test('advance-stage rejects a stale from_stage so a double click cannot skip stage 3', function () {
+    $fixture = makePortalFixture();
+    $interest = $fixture['interest'];
+    $interest->update([
+        'status' => Interest::STATUS_LANJUT,
+        'current_stage' => 3,
+    ]);
+    ChatRoom::query()->create(['interest_id' => $interest->id, 'status' => 'unlocked']);
+
+    // Halaman usang masih menampilkan Tahap 2, padahal server sudah di Tahap 3.
+    $this->actingAs($fixture['receiverGuardian'])
+        ->post("/guardian/interests/{$interest->id}/advance-stage", ['from_stage' => 2])
+        ->assertRedirect();
+
+    expect($interest->refresh()->current_stage)->toBe(3)
+        ->and(Message::query()->where('sender_role', 'system')->count())->toBe(0);
+
+    // Tahap yang sesuai tetap berhasil.
+    $this->actingAs($fixture['receiverGuardian'])
+        ->post("/guardian/interests/{$interest->id}/advance-stage", ['from_stage' => 3])
+        ->assertRedirect();
+
+    expect($interest->refresh()->current_stage)->toBe(4);
+});
+
+test('advance-stage validates from_stage as an integer between 1 and 4', function () {
+    $fixture = makePortalFixture();
+    $interest = $fixture['interest'];
+    $interest->update(['status' => Interest::STATUS_LANJUT, 'current_stage' => 3]);
+
+    $this->actingAs($fixture['receiverGuardian'])
+        ->post("/guardian/interests/{$interest->id}/advance-stage", ['from_stage' => 'abc'])
+        ->assertSessionHasErrors('from_stage');
+
+    expect($interest->refresh()->current_stage)->toBe(3);
 });

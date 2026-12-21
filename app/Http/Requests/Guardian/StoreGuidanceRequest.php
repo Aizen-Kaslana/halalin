@@ -36,7 +36,7 @@ class StoreGuidanceRequest extends FormRequest
             return false;
         }
 
-        return $user->can('sendGuidance', $interest);
+        return $user->can('sendGuidance', $interest) && $user->can('sendMessage', $chatRoom);
     }
 
     /**

@@ -30,6 +30,7 @@ export function ChatMonitorPanel({
 
     const isRoomUnlocked =
         interest.status === 'LANJUT' &&
+        interest.current_stage === 2 &&
         interest.chat_room?.status === 'unlocked';
 
     useEffect(() => {
@@ -69,7 +70,11 @@ export function ChatMonitorPanel({
                     ciphertext_sha256: encrypted.ciphertextSha256,
                 };
             } catch {
-                payload = { body: trimmed };
+                toast.error(
+                    'Enkripsi gagal. Pesan tidak dikirim demi keamanan; coba muat ulang halaman.',
+                );
+                setProcessing(false);
+                return;
             }
         }
 
@@ -141,8 +146,7 @@ export function ChatMonitorPanel({
                     <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border py-12 text-center text-sm text-muted-foreground">
                         <Lock className="h-5 w-5 text-warning-foreground" />
                         <p>
-                            Ruang obrolan terarah masih terkunci hingga keempat
-                            pihak memberikan persetujuan.
+                            Ruang obrolan sedang terkunci.
                         </p>
                     </div>
                 ) : messages.length === 0 ? (

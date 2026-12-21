@@ -23,7 +23,7 @@ beforeEach(function () {
     $this->activate = fn (Interest $interest) => app(ActivateTaaruf::class)->execute($interest);
 });
 
-test('activates a four-party approved interest with a locked room', function () {
+test('activates a four-party approved interest with an unlocked room', function () {
     $interest = ($this->makeInterest)();
 
     expect(($this->activate)($interest))->toBeTrue()
@@ -32,7 +32,7 @@ test('activates a four-party approved interest with a locked room', function () 
 
     $rooms = ChatRoom::where('interest_id', $interest->id)->get();
     expect($rooms)->toHaveCount(1)
-        ->and($rooms->first()->status)->toBe('locked')
+        ->and($rooms->first()->status)->toBe('unlocked')
         ->and($rooms->first()->expires_at)->toBeNull();
 });
 

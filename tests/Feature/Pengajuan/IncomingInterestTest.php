@@ -59,7 +59,7 @@ describe('accept', function () {
             ->and(ChatRoom::count())->toBe(0);
     });
 
-    test('activates with a locked room when both guardians already approved', function () {
+    test('activates with an unlocked room when both guardians already approved', function () {
         $this->interest->update([
             'sender_guardian_approved_at' => now(),
             'receiver_guardian_approved_at' => now(),
@@ -71,7 +71,7 @@ describe('accept', function () {
         expect($interest->status)->toBe(Interest::STATUS_LANJUT)
             ->and($interest->current_stage)->toBe(2)
             ->and(ChatRoom::where('interest_id', $interest->id)->count())->toBe(1)
-            ->and(ChatRoom::where('interest_id', $interest->id)->sole()->status)->toBe('locked');
+            ->and(ChatRoom::where('interest_id', $interest->id)->sole()->status)->toBe('unlocked');
     });
 
     test('leaves the receiver\'s other incoming interests untouched', function () {

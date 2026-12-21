@@ -13,11 +13,10 @@ class ActivateTaaruf
      * (`Interest::isFourPartyApproved()`): status menjadi LANJUT, tahap 2,
      * dan ruang chat dibuat.
      *
-     * Ruang chat dibuat dengan status `locked`, sehingga calon belum bisa
-     * mengirim pesan. Membukanya (`unlocked`) adalah tugas portal wali setelah
-     * `sender_guardian_chat_approved_at` dan `receiver_guardian_chat_approved_at`
-     * terisi. Ruang yang sudah ada tidak diubah statusnya, dan `expires_at`
-     * tidak diisi di sini.
+     * Ruang chat dibuat `unlocked` sejak Tahap 2. Siapa yang boleh menulis
+     * ditentukan `ChatRoomPolicy::sendMessage` per tahap: Tahap 2 hanya wali,
+     * Tahap 3 hanya calon. Ruang yang sudah ada tidak diubah statusnya, dan
+     * `expires_at` tidak diisi di sini.
      *
      * Idempoten dan aman dipanggil dari mana saja (penerimaan calon maupun
      * persetujuan wali).
@@ -42,7 +41,7 @@ class ActivateTaaruf
                 'current_stage' => 2,
             ]);
 
-            ChatRoom::firstOrCreate(['interest_id' => $locked->id], ['status' => 'locked']);
+            ChatRoom::firstOrCreate(['interest_id' => $locked->id], ['status' => 'unlocked']);
 
             return true;
         });

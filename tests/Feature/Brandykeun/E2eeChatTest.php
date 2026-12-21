@@ -219,6 +219,9 @@ test('chat messages support encrypted envelopes and backward-compatible plaintex
 test('guardian guidance endpoint supports encrypted and plaintext messages', function () {
     Event::fake([MessageSent::class]);
 
+    // Wali hanya boleh menulis pada Tahap 2.
+    $this->room->interest->update(['current_stage' => 2]);
+
     $ciphertext = base64_encode('guardian-encrypted-guidance');
     $iv = base64_encode('123456789012');
     $sha256 = hash('sha256', $ciphertext);
@@ -269,4 +272,18 @@ test('chat room policy denies sendMessage when a user block exists between parti
             'content' => 'Pesan setelah blokir',
         ])
         ->assertForbidden();
+});
+
+test('chat permissions per stage: stage 2 guardians only, stage 3 candidates only', function () {
+    $interest = $this->room->interest;
+
+    $interest->update(['current_stage' => 2]);
+    $this->room->refresh();
+    expect($this->senderGuardian->can('sendMessage', $this->room))->toBeTrue()
+        ->and($this->sender->can('sendMessage', $this->room))->toBeFalse();
+
+    $interest->update(['current_stage' => 3]);
+    $this->room->refresh();
+    expect($this->senderGuardian->can('sendMessage', $this->room))->toBeFalse()
+        ->and($this->sender->can('sendMessage', $this->room))->toBeTrue();
 });

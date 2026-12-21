@@ -35,6 +35,10 @@ class AdvanceStageRequest extends FormRequest
      */
     public function rules(): array
     {
-        return [];
+        return [
+            // Tahap yang dilihat wali saat menekan tombol; mencegah klik ganda
+            // atau halaman usang menaikkan tahap dua kali.
+            'from_stage' => ['nullable', 'integer', 'min:1', 'max:4'],
+        ];
     }
 }

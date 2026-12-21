@@ -80,7 +80,8 @@ class InterestPolicy
 
     public function sendGuidance(User $user, Interest $interest): bool
     {
-        if ($interest->status !== Interest::STATUS_LANJUT) {
+        // Wali hanya boleh menulis pada Tahap 2; Tahap 3 dst. hanya menyimak.
+        if ($interest->status !== Interest::STATUS_LANJUT || (int) $interest->current_stage !== 2) {
             return false;
         }
 
