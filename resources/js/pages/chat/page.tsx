@@ -61,8 +61,19 @@ function ActiveChatRoom({
 
         void initE2ee();
 
+        // Sinkron berkala: membungkus kunci untuk anggota yang baru siap dan
+        // mengambil kunci yang baru dibagikan anggota lain.
+        const syncTimer = window.setInterval(() => {
+            void ensureRoomKey(roomId, userId).then((roomKey) => {
+                if (!cancelled) {
+                    setE2eeReady(roomKey.ready);
+                }
+            });
+        }, 20000);
+
         return () => {
             cancelled = true;
+            window.clearInterval(syncTimer);
         };
     }, [roomId, userId]);
 

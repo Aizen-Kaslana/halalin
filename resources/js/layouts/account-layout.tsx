@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import Footer from '@/components/footer';
 import Navbar from '@/components/navbar';
+import { useE2eeBootstrap } from '@/hooks/use-e2ee-bootstrap';
 
 export default function AccountLayout({
     children,
@@ -8,6 +9,8 @@ export default function AccountLayout({
     children: ReactNode;
     logoHref?: unknown;
 }) {
+    useE2eeBootstrap();
+
     return (
         <div className="flex min-h-dvh w-full flex-col bg-background text-foreground">
             <Navbar />

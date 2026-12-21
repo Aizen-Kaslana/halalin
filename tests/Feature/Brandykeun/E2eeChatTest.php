@@ -287,3 +287,97 @@ test('chat permissions per stage: stage 2 guardians only, stage 3 candidates onl
     expect($this->senderGuardian->can('sendMessage', $this->room))->toBeFalse()
         ->and($this->sender->can('sendMessage', $this->room))->toBeTrue();
 });
+
+test('room keys are insert-only, new members cannot create their own version, and holders can share an existing version', function () {
+    foreach ([$this->sender, $this->senderGuardian, $this->receiverGuardian] as $member) {
+        UserE2eeKey::create([
+            'user_id' => $member->id,
+            'public_key_jwk' => sampleJwk((string) $member->id),
+            'key_fingerprint' => hash('sha256', 'key-'.$member->id),
+        ]);
+    }
+
+    // Kunci versi 1 dibuat sebelum penerima (kandidat 2) punya kunci publik.
+    $this->actingAs($this->sender)
+        ->postJson(route('brandykeun.e2ee.room-keys.store', $this->room), [
+            'key_version' => 1,
+            'keys' => [
+                ['user_id' => $this->sender->id, 'encrypted_room_key' => base64_encode('w-sender')],
+                ['user_id' => $this->senderGuardian->id, 'encrypted_room_key' => base64_encode('w-sg')],
+            ],
+        ])
+        ->assertOk()
+        ->assertJsonPath('storedCount', 2);
+
+    UserE2eeKey::create([
+        'user_id' => $this->receiver->id,
+        'public_key_jwk' => sampleJwk('receiver'),
+        'key_fingerprint' => hash('sha256', 'key-receiver'),
+    ]);
+
+    // Anggota yang belum memegang kunci tidak boleh membuat versi sendiri
+    // ataupun menulis bungkusan untuk versi yang ada.
+    $this->actingAs($this->receiver)
+        ->postJson(route('brandykeun.e2ee.room-keys.store', $this->room), [
+            'key_version' => 2,
+            'keys' => [['user_id' => $this->receiver->id, 'encrypted_room_key' => base64_encode('own')]],
+        ])
+        ->assertStatus(409)
+        ->assertJsonPath('latestKeyVersion', 1);
+
+    $this->actingAs($this->receiver)
+        ->postJson(route('brandykeun.e2ee.room-keys.store', $this->room), [
+            'key_version' => 1,
+            'keys' => [['user_id' => $this->receiver->id, 'encrypted_room_key' => base64_encode('own')]],
+        ])
+        ->assertStatus(409);
+
+    // Penerima belum dibungkuskan, dan tampil di daftar `wrapped` tanpa dia.
+    $show = $this->actingAs($this->sender)
+        ->getJson(route('brandykeun.e2ee.room-keys.show', $this->room))
+        ->assertOk();
+    expect(collect($show->json('wrapped'))->pluck('user_id')->all())
+        ->toContain($this->sender->id, $this->senderGuardian->id)
+        ->not->toContain($this->receiver->id);
+
+    // Pemegang versi 1 membungkus ulang untuk penerima; bungkusan lama tidak ditimpa.
+    $this->actingAs($this->senderGuardian)
+        ->postJson(route('brandykeun.e2ee.room-keys.store', $this->room), [
+            'key_version' => 1,
+            'keys' => [
+                ['user_id' => $this->receiver->id, 'encrypted_room_key' => base64_encode('w-receiver')],
+                ['user_id' => $this->sender->id, 'encrypted_room_key' => base64_encode('tampered')],
+            ],
+        ])
+        ->assertOk()
+        ->assertJsonPath('storedCount', 1)
+        ->assertJsonPath('skippedCount', 1);
+
+    expect(ChatRoomKey::where('room_id', $this->room->id)->where('user_id', $this->sender->id)->value('encrypted_room_key'))
+        ->toBe(base64_encode('w-sender'))
+        ->and(ChatRoomKey::where('room_id', $this->room->id)->where('user_id', $this->receiver->id)->value('encrypted_room_key'))
+        ->toBe(base64_encode('w-receiver'));
+
+    // Kunci publik berubah setelah bungkusan dibuat (perangkat baru): boleh dibungkus ulang.
+    $this->travel(5)->minutes();
+    UserE2eeKey::where('user_id', $this->receiver->id)->update([
+        'public_key_jwk' => sampleJwk('receiver-new'),
+        'key_fingerprint' => hash('sha256', 'key-receiver-new'),
+    ]);
+
+    $stale = $this->actingAs($this->sender)
+        ->getJson(route('brandykeun.e2ee.room-keys.show', $this->room))
+        ->json('wrapped');
+    expect(collect($stale)->firstWhere('user_id', $this->receiver->id)['stale'])->toBeTrue();
+
+    $this->actingAs($this->sender)
+        ->postJson(route('brandykeun.e2ee.room-keys.store', $this->room), [
+            'key_version' => 1,
+            'keys' => [['user_id' => $this->receiver->id, 'encrypted_room_key' => base64_encode('w-receiver-2')]],
+        ])
+        ->assertOk()
+        ->assertJsonPath('storedCount', 1);
+
+    expect(ChatRoomKey::where('room_id', $this->room->id)->where('user_id', $this->receiver->id)->value('encrypted_room_key'))
+        ->toBe(base64_encode('w-receiver-2'));
+});

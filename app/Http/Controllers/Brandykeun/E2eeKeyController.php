@@ -10,6 +10,7 @@ use App\Models\UserE2eeKey;
 use App\Services\Brandykeun\ActivePendampingResolver;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Validation\ValidationException;
 use stdClass;
@@ -167,11 +168,31 @@ class E2eeKeyController extends Controller
             ->where('room_id', $room->id)
             ->max('key_version') ?? 0);
 
+        // Siapa yang sudah dibungkuskan kunci versi berapa. `stale` berarti kunci
+        // publik pengguna berubah setelah bungkusan dibuat (mis. perangkat baru),
+        // sehingga pemegang kunci perlu membungkus ulang.
+        $publicKeyUpdatedAt = UserE2eeKey::query()
+            ->whereIn('user_id', $memberIds)
+            ->pluck('updated_at', 'user_id');
+
+        $wrapped = ChatRoomKey::query()
+            ->where('room_id', $room->id)
+            ->whereNull('revoked_at')
+            ->get(['user_id', 'key_version', 'updated_at'])
+            ->map(fn (ChatRoomKey $row) => [
+                'user_id' => (int) $row->user_id,
+                'key_version' => (int) $row->key_version,
+                'stale' => $publicKeyUpdatedAt->has($row->user_id)
+                    && $publicKeyUpdatedAt->get($row->user_id)->gt($row->updated_at),
+            ])
+            ->values();
+
         return response()->json([
             'myKeys' => $myKeys,
             'memberIds' => $memberIds,
             'memberPublicKeys' => $memberPublicKeys === [] ? new stdClass : $memberPublicKeys,
             'latestKeyVersion' => $latestKeyVersion,
+            'wrapped' => $wrapped,
         ]);
     }
 
@@ -199,28 +220,96 @@ class E2eeKeyController extends Controller
             }
         }
 
-        $now = now();
         $keyVersion = (int) $validated['key_version'];
+        $userId = (int) $request->user()->id;
 
-        foreach ($validated['keys'] as $entry) {
-            ChatRoomKey::updateOrCreate(
-                [
-                    'room_id' => $room->id,
-                    'user_id' => (int) $entry['user_id'],
-                    'key_version' => $keyVersion,
-                ],
-                [
-                    'encrypted_room_key' => $entry['encrypted_room_key'],
-                    'authorized_from' => $now,
-                    'revoked_at' => null,
-                ],
-            );
+        $result = DB::transaction(function () use ($room, $validated, $keyVersion, $userId): array {
+            // Serialkan semua penulisan kunci per ruang agar versi tidak bentrok.
+            ChatRoom::query()->whereKey($room->id)->lockForUpdate()->first();
+
+            $latest = (int) (ChatRoomKey::query()->where('room_id', $room->id)->max('key_version') ?? 0);
+            $holdsVersion = fn (int $version): bool => ChatRoomKey::query()
+                ->where('room_id', $room->id)
+                ->where('user_id', $userId)
+                ->where('key_version', $version)
+                ->whereNull('revoked_at')
+                ->exists();
+
+            if ($keyVersion === $latest + 1) {
+                // Versi baru: hanya saat belum ada kunci sama sekali, atau oleh
+                // anggota yang memegang versi terbaru (rotasi). Anggota baru
+                // tidak boleh membuat versi sendiri.
+                if ($latest > 0 && ! $holdsVersion($latest)) {
+                    return ['conflict' => true, 'latest' => $latest];
+                }
+            } elseif ($keyVersion <= $latest && $keyVersion >= 1) {
+                // Menambah bungkusan untuk versi yang sudah ada: hanya pemegangnya.
+                if (! $holdsVersion($keyVersion)) {
+                    return ['conflict' => true, 'latest' => $latest];
+                }
+            } else {
+                return ['conflict' => true, 'latest' => $latest];
+            }
+
+            $publicKeyUpdatedAt = UserE2eeKey::query()
+                ->whereIn('user_id', collect($validated['keys'])->pluck('user_id')->map(fn ($id) => (int) $id))
+                ->pluck('updated_at', 'user_id');
+
+            $now = now();
+            $stored = 0;
+            $skipped = 0;
+
+            foreach ($validated['keys'] as $entry) {
+                $targetId = (int) $entry['user_id'];
+                $existing = ChatRoomKey::query()
+                    ->where('room_id', $room->id)
+                    ->where('user_id', $targetId)
+                    ->where('key_version', $keyVersion)
+                    ->first();
+
+                if ($existing === null) {
+                    ChatRoomKey::create([
+                        'room_id' => $room->id,
+                        'user_id' => $targetId,
+                        'key_version' => $keyVersion,
+                        'encrypted_room_key' => $entry['encrypted_room_key'],
+                        'authorized_from' => $now,
+                    ]);
+                    $stored++;
+
+                    continue;
+                }
+
+                // Bungkusan yang sudah ada tidak boleh ditimpa, kecuali kunci
+                // publik pemiliknya berubah setelah bungkusan itu dibuat.
+                $publicUpdated = $publicKeyUpdatedAt->get($targetId);
+                if ($publicUpdated !== null && $publicUpdated->gt($existing->updated_at)) {
+                    $existing->update([
+                        'encrypted_room_key' => $entry['encrypted_room_key'],
+                        'authorized_from' => $now,
+                        'revoked_at' => null,
+                    ]);
+                    $stored++;
+                } else {
+                    $skipped++;
+                }
+            }
+
+            return ['conflict' => false, 'stored' => $stored, 'skipped' => $skipped];
+        });
+
+        if ($result['conflict']) {
+            return response()->json([
+                'message' => 'Versi kunci ruang sudah berubah atau Anda tidak memegang versi tersebut. Muat ulang kunci ruang.',
+                'latestKeyVersion' => $result['latest'],
+            ], 409);
         }
 
         return response()->json([
             'status' => 'ok',
             'keyVersion' => $keyVersion,
-            'storedCount' => count($validated['keys']),
+            'storedCount' => $result['stored'],
+            'skippedCount' => $result['skipped'],
         ]);
     }
 }

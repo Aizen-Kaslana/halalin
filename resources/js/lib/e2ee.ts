@@ -27,6 +27,7 @@ interface RoomKeysResponse {
     memberIds: number[];
     memberPublicKeys: Record<string, JsonWebKey>;
     latestKeyVersion: number;
+    wrapped?: Array<{ user_id: number; key_version: number; stale?: boolean }>;
 }
 
 interface UserKeysResponse {
@@ -358,10 +359,104 @@ export async function ensureUserKeyPair(
     return promise;
 }
 
+async function wrapRawKeyFor(
+    rawAesBytes: ArrayBuffer,
+    jwk: JsonWebKey,
+): Promise<string | null> {
+    try {
+        const peerPubKey = await window.crypto.subtle.importKey(
+            'jwk',
+            { ...jwk, key_ops: ['encrypt'] },
+            { name: 'RSA-OAEP', hash: 'SHA-256' },
+            false,
+            ['encrypt'],
+        );
+        const encryptedBytes = await window.crypto.subtle.encrypt(
+            { name: 'RSA-OAEP' },
+            peerPubKey,
+            rawAesBytes,
+        );
+        return bufferToBase64(encryptedBytes);
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Bungkus ulang kunci ruang yang kita pegang untuk anggota yang sudah punya
+ * kunci publik tetapi belum (atau tidak lagi valid) dibungkuskan. Versi kunci
+ * tidak berubah, sehingga pesan lama ikut terbaca anggota tersebut.
+ */
+async function shareHeldKeysWithMembers(
+    roomId: number,
+    roomData: RoomKeysResponse,
+    privateKey: CryptoKey,
+): Promise<void> {
+    const memberIds = roomData.memberIds ?? [];
+    const memberPublicKeys = roomData.memberPublicKeys ?? {};
+    const wrapped = roomData.wrapped ?? [];
+
+    for (const row of roomData.myKeys) {
+        const needed = memberIds.filter((id) => {
+            if (!memberPublicKeys[String(id)]) return false;
+            const existing = wrapped.find(
+                (w) => w.user_id === id && w.key_version === row.key_version,
+            );
+            return !existing || existing.stale === true;
+        });
+
+        if (needed.length === 0) continue;
+
+        let rawAesBytes: ArrayBuffer;
+        try {
+            rawAesBytes = await window.crypto.subtle.decrypt(
+                { name: 'RSA-OAEP' },
+                privateKey,
+                base64ToUint8Array(row.encrypted_room_key),
+            );
+        } catch {
+            continue;
+        }
+
+        const entries: Array<{ user_id: number; encrypted_room_key: string }> =
+            [];
+        for (const memberId of needed) {
+            const encrypted = await wrapRawKeyFor(
+                rawAesBytes,
+                memberPublicKeys[String(memberId)],
+            );
+            if (encrypted) {
+                entries.push({ user_id: memberId, encrypted_room_key: encrypted });
+            }
+        }
+
+        if (entries.length === 0) continue;
+
+        try {
+            await fetch(`/chat/${roomId}/keys`, {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: buildHeaders(true),
+                body: JSON.stringify({
+                    key_version: row.key_version,
+                    keys: entries,
+                }),
+            });
+        } catch {
+            // Best-effort; akan dicoba lagi pada sinkronisasi berikutnya.
+        }
+    }
+}
+
 export async function ensureRoomKey(
     roomId: number,
     userId: number,
-): Promise<{ ready: boolean; keyVersion: number; missingMembers: number[] }> {
+): Promise<{
+    ready: boolean;
+    keyVersion: number;
+    missingMembers: number[];
+    waiting?: boolean;
+}> {
     if (!isCryptoAvailable() || !roomId || !userId) {
         return { ready: false, keyVersion: 0, missingMembers: [] };
     }
@@ -376,121 +471,126 @@ export async function ensureRoomKey(
         return { ready: false, keyVersion: 0, missingMembers: [] };
     }
 
-    const roomData = await fetchRoomKeys(roomId, userId);
-    if (!roomData) {
-        return { ready: false, keyVersion: 0, missingMembers: [] };
-    }
+    // Maksimal 3 putaran: jika ada bentrok pembuatan versi (409), ambil ulang
+    // kunci ruang dan pakai versi yang sudah dibuat anggota lain.
+    for (let attempt = 0; attempt < 3; attempt++) {
+        const roomData = await fetchRoomKeys(roomId, userId);
+        if (!roomData) {
+            return { ready: false, keyVersion: 0, missingMembers: [] };
+        }
 
-    const memberIds = roomData.memberIds ?? [];
-    const memberPublicKeys = roomData.memberPublicKeys ?? {};
-    const missingMembers = memberIds.filter((id) => !memberPublicKeys[String(id)]);
+        const memberIds = roomData.memberIds ?? [];
+        const memberPublicKeys = roomData.memberPublicKeys ?? {};
+        const missingMembers = memberIds.filter(
+            (id) => !memberPublicKeys[String(id)],
+        );
 
-    if (roomData.myKeys.length > 0) {
-        let bestVersion = 0;
-        for (const row of roomData.myKeys) {
-            const unwrapped = await unwrapAndCacheRoomKey(
+        if (roomData.myKeys.length > 0) {
+            let bestVersion = 0;
+            for (const row of roomData.myKeys) {
+                const unwrapped = await unwrapAndCacheRoomKey(
+                    roomId,
+                    userId,
+                    row,
+                    userRecord.privateKey,
+                );
+                if (unwrapped && row.key_version > bestVersion) {
+                    bestVersion = row.key_version;
+                }
+            }
+
+            await shareHeldKeysWithMembers(
                 roomId,
-                userId,
-                row,
+                roomData,
                 userRecord.privateKey,
             );
-            if (unwrapped && row.key_version > bestVersion) {
-                bestVersion = row.key_version;
+
+            if (bestVersion > 0) {
+                latestRoomVersionCache.set(`${userId}:${roomId}`, bestVersion);
+                return { ready: true, keyVersion: bestVersion, missingMembers };
             }
+
+            // Bungkusan kita tidak bisa dibuka (kunci perangkat berubah):
+            // tunggu pemegang kunci lain membungkus ulang.
+            return { ready: false, keyVersion: 0, missingMembers, waiting: true };
         }
 
-        if (bestVersion > 0) {
-            latestRoomVersionCache.set(`${userId}:${roomId}`, bestVersion);
-            return { ready: true, keyVersion: bestVersion, missingMembers };
+        if (roomData.latestKeyVersion > 0) {
+            // Kunci ruang sudah dibuat anggota lain. Jangan membuat versi
+            // sendiri; tunggu sampai pemegang kunci membungkusnya untuk kita.
+            return { ready: false, keyVersion: 0, missingMembers, waiting: true };
         }
-    }
 
-    try {
-        const aesKey = await window.crypto.subtle.generateKey(
-            { name: 'AES-GCM', length: 256 },
-            true,
-            ['encrypt', 'decrypt'],
-        );
-        const rawAesBytes = await window.crypto.subtle.exportKey('raw', aesKey);
-        const nextVersion =
-            roomData.latestKeyVersion > 0 ? roomData.latestKeyVersion + 1 : 1;
+        // Belum ada kunci sama sekali: kita yang membuat versi 1.
+        try {
+            const aesKey = await window.crypto.subtle.generateKey(
+                { name: 'AES-GCM', length: 256 },
+                true,
+                ['encrypt', 'decrypt'],
+            );
+            const rawAesBytes = await window.crypto.subtle.exportKey(
+                'raw',
+                aesKey,
+            );
 
-        const wrappedEntries: Array<{
-            user_id: number;
-            encrypted_room_key: string;
-        }> = [];
+            const wrappedEntries: Array<{
+                user_id: number;
+                encrypted_room_key: string;
+            }> = [];
 
-        for (const memberId of memberIds) {
-            const jwk =
-                memberPublicKeys[String(memberId)] ??
-                (memberId === userId ? userRecord.publicKeyJwk : undefined);
+            for (const memberId of memberIds) {
+                const jwk =
+                    memberPublicKeys[String(memberId)] ??
+                    (memberId === userId ? userRecord.publicKeyJwk : undefined);
+                if (!jwk) continue;
 
-            if (!jwk) {
+                const encrypted = await wrapRawKeyFor(rawAesBytes, jwk);
+                if (encrypted) {
+                    wrappedEntries.push({
+                        user_id: memberId,
+                        encrypted_room_key: encrypted,
+                    });
+                }
+            }
+
+            if (wrappedEntries.length === 0) {
+                return { ready: false, keyVersion: 0, missingMembers };
+            }
+
+            const postRes = await fetch(`/chat/${roomId}/keys`, {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: buildHeaders(true),
+                body: JSON.stringify({ key_version: 1, keys: wrappedEntries }),
+            });
+
+            if (postRes.status === 409) {
+                roomKeysFetchInFlight.delete(`${userId}:${roomId}`);
                 continue;
             }
 
-            try {
-                const normalizedJwk: JsonWebKey = {
-                    ...jwk,
-                    key_ops: ['encrypt'],
-                };
-                const peerPubKey = await window.crypto.subtle.importKey(
-                    'jwk',
-                    normalizedJwk,
-                    { name: 'RSA-OAEP', hash: 'SHA-256' },
-                    false,
-                    ['encrypt'],
-                );
-                const encryptedBytes = await window.crypto.subtle.encrypt(
-                    { name: 'RSA-OAEP' },
-                    peerPubKey,
-                    rawAesBytes,
-                );
-                wrappedEntries.push({
-                    user_id: memberId,
-                    encrypted_room_key: bufferToBase64(encryptedBytes),
-                });
-            } catch {
-                // Skip invalid member JWK without failing the whole room
+            if (!postRes.ok) {
+                return { ready: false, keyVersion: 0, missingMembers };
             }
-        }
 
-        if (wrappedEntries.length === 0) {
+            const nonExtractableAesKey = await window.crypto.subtle.importKey(
+                'raw',
+                rawAesBytes,
+                { name: 'AES-GCM' },
+                false,
+                ['encrypt', 'decrypt'],
+            );
+
+            roomKeyCache.set(`${userId}:${roomId}:1`, nonExtractableAesKey);
+            latestRoomVersionCache.set(`${userId}:${roomId}`, 1);
+
+            return { ready: true, keyVersion: 1, missingMembers };
+        } catch {
             return { ready: false, keyVersion: 0, missingMembers };
         }
-
-        const postRes = await fetch(`/chat/${roomId}/keys`, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: buildHeaders(true),
-            body: JSON.stringify({
-                key_version: nextVersion,
-                keys: wrappedEntries,
-            }),
-        });
-
-        if (!postRes.ok) {
-            return { ready: false, keyVersion: 0, missingMembers };
-        }
-
-        const nonExtractableAesKey = await window.crypto.subtle.importKey(
-            'raw',
-            rawAesBytes,
-            { name: 'AES-GCM' },
-            false,
-            ['encrypt', 'decrypt'],
-        );
-
-        roomKeyCache.set(
-            `${userId}:${roomId}:${nextVersion}`,
-            nonExtractableAesKey,
-        );
-        latestRoomVersionCache.set(`${userId}:${roomId}`, nextVersion);
-
-        return { ready: true, keyVersion: nextVersion, missingMembers };
-    } catch {
-        return { ready: false, keyVersion: 0, missingMembers };
     }
+
+    return { ready: false, keyVersion: 0, missingMembers: [], waiting: true };
 }
 
 export async function encryptMessage(

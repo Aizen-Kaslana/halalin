@@ -1,11 +1,14 @@
 import Footer from '@/components/footer';
 import Navbar from '@/components/navbar';
+import { useE2eeBootstrap } from '@/hooks/use-e2ee-bootstrap';
 
 export default function UserLayout({
     children,
 }: {
     children: React.ReactNode;
 }) {
+    useE2eeBootstrap();
+
     return (
         <div className="flex min-h-screen w-full flex-col overflow-x-hidden bg-background text-foreground">
             <Navbar />
